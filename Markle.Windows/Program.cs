@@ -10,11 +10,22 @@ internal static class Program
     private const string PipeName = "Markle.Windows.OpenFile";
 
     internal static readonly FrozenSet<string> MarkdownExtensions =
-        new[] { ".md", ".markdown", ".mdown" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        new[] { ".md", ".markdown", ".mdown", ".mkdn", ".mkd", ".mdx", ".txt", ".text" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> BinaryExtensions =
+        new[]
+        {
+            ".exe", ".dll", ".pdb", ".zip", ".7z", ".rar", ".msi",
+            ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp",
+            ".pdf", ".mp3", ".mp4", ".avi", ".mov"
+        }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     [STAThread]
     private static void Main(string[] args)
     {
+        // Shift-JIS / CP932 等のフォールバック読み込みを有効化
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
         var initialPath = args.FirstOrDefault(IsMarkdownPath);
         using var mutex = new Mutex(initiallyOwned: true, MutexName, out var isFirstInstance);
         if (!isFirstInstance)
@@ -36,6 +47,16 @@ internal static class Program
         !string.IsNullOrWhiteSpace(value) &&
         !value.StartsWith("--", StringComparison.Ordinal) &&
         MarkdownExtensions.Contains(Path.GetExtension(value));
+
+    /// <summary>
+    /// ドラッグ＆ドロップされたパスが開けるテキスト系ファイルかどうかを判定する。
+    /// </summary>
+    internal static bool IsDroppableTextFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        var ext = Path.GetExtension(path);
+        return string.IsNullOrEmpty(ext) || !BinaryExtensions.Contains(ext);
+    }
 
     private static void SendOpenRequest(string? path)
     {

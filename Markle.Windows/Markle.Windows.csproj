@@ -9,8 +9,9 @@
     <RootNamespace>Markle.Windows</RootNamespace>
     <AssemblyName>Markle</AssemblyName>
     <Product>Markle</Product>
+    <Company>777Labs</Company>
     <AssemblyTitle>Markle</AssemblyTitle>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Description>Lightweight native Markdown editor and viewer</Description>
     <ApplicationIcon>..\assets\icon.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>

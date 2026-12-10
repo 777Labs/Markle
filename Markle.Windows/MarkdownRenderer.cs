@@ -1,53 +1,51 @@
-using System.Collections.Concurrent;
-using System.Drawing;
 using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Markle.Windows;
 
-internal sealed record TocEntry(string Title, int Level, int Position)
+internal enum SyncTokenKind
 {
+    SkipText,
+    InlineBadge,
+    HeadingAnchor,
+    Hyperlink
+}
+
+internal sealed record SyncToken(SyncTokenKind Kind, string PlainText, string? Extra = null, int TocIndex = -1);
+
+internal sealed record TocEntry(string Title, int Level, int SourceLineIndex)
+{
+    public int PreviewCharIndex { get; set; }
     public override string ToString() => Title;
 }
 
+internal sealed record RenderResult(string Rtf, List<TocEntry> Toc, List<SyncToken> Tokens);
+
 internal static partial class MarkdownRenderer
 {
-    private static readonly Color BodyColor = Color.FromArgb(230, 237, 243);
-    private static readonly Color MutedColor = Color.FromArgb(139, 148, 158);
-    private static readonly Color HeadingColor = Color.FromArgb(121, 192, 255);
-    private static readonly Color AccentColor = Color.FromArgb(126, 231, 135);
-    private static readonly Color CodeColor = Color.FromArgb(201, 209, 217);
-    private static readonly Color CodeBack = Color.FromArgb(22, 27, 34);
-    private static readonly Color LinkColor = Color.FromArgb(121, 192, 255);
-    private static readonly Color BorderColor = Color.FromArgb(48, 54, 61);
-
-    // Font cache to prevent GDI resource exhaustion and eliminate GC allocation on every render
-    private static readonly ConcurrentDictionary<(string FontFamily, int SizeKey, FontStyle Style), Font> FontCache = new();
-
-    private static Font GetCachedFont(string fontFamily, float size, FontStyle style)
-    {
-        var sizeKey = (int)Math.Round(size * 10);
-        return FontCache.GetOrAdd((fontFamily, sizeKey, style), static key =>
-            new Font(key.FontFamily, key.SizeKey / 10f, key.Style, GraphicsUnit.Point));
-    }
-
-    [GeneratedRegex(@"(\*\*.+?\*\*|~~.+?~~|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\([^)]+\))", RegexOptions.Compiled)]
+    [GeneratedRegex(@"(!\[[^\]]*\]\([^)]+\)|\*\*.+?\*\*|~~.+?~~|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\([^)]+\))", RegexOptions.Compiled)]
     private static partial Regex GetInlinePattern();
 
-    [GeneratedRegex(@"\b(class|struct|interface|enum|public|private|protected|internal|static|void|int|string|bool|var|let|const|function|return|if|else|for|foreach|while|using|namespace|new|true|false|null|async|await|def|import|from|print|try|catch|throw)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(fn|let|mut|pub|impl|trait|type|struct|enum|match|use|mod|crate|super|self|where|ref|move|dyn|async|await|class|interface|record|public|private|protected|internal|static|void|int|long|float|double|string|bool|char|byte|var|const|def|function|return|if|else|elif|for|foreach|while|loop|break|continue|using|namespace|new|true|false|null|nil|None|try|catch|finally|throw|raise|except|import|from|as|in|is|not|and|or|package|func|select|switch|case|default|go|defer)\b", RegexOptions.Compiled)]
     private static partial Regex GetKeywordPattern();
 
-    [GeneratedRegex(@"(""[^""]*""|'[^']*')", RegexOptions.Compiled)]
+    [GeneratedRegex(@"(@""[^""]*""|""[^""\\]*(?:\\.[^""\\]*)*""|'[^'\\]*(?:\\.[^'\\]*)*')", RegexOptions.Compiled)]
     private static partial Regex GetStringPattern();
 
-    [GeneratedRegex(@"(//.*$|#.*$)", RegexOptions.Compiled)]
+    [GeneratedRegex(@"(//.*$|#.*$|/\*.*?\*/)", RegexOptions.Compiled)]
     private static partial Regex GetCommentPattern();
 
-    [GeneratedRegex(@"^(#{1,3})\s+(.+?)\s*#*\s*$", RegexOptions.Compiled)]
+    [GeneratedRegex(@"\b\d+(\.\d+)?\b", RegexOptions.Compiled)]
+    private static partial Regex GetNumberPattern();
+
+    [GeneratedRegex(@"^(#{1,6})\s+(.+?)\s*#*\s*$", RegexOptions.Compiled)]
     private static partial Regex GetHeadingPattern();
 
     [GeneratedRegex(@"^(---+|\*\*\*+|___+)$", RegexOptions.Compiled)]
     private static partial Regex GetDividerPattern();
+
+    [GeneratedRegex(@"^\s*[-+*]\s+\[([ xX])\]\s+(.+)$", RegexOptions.Compiled)]
+    private static partial Regex GetTaskPattern();
 
     [GeneratedRegex(@"^\s*([-+*])\s+(.+)$", RegexOptions.Compiled)]
     private static partial Regex GetBulletPattern();
@@ -58,109 +56,265 @@ internal static partial class MarkdownRenderer
     [GeneratedRegex(@"^\[(?<label>[^\]]+)\]\((?<url>[^)]+)\)$", RegexOptions.Compiled)]
     private static partial Regex GetLinkPattern();
 
-    [GeneratedRegex(@"(`[^`]+`|\*\*.+?\*\*|\*.+?\*|~~.+?~~|\[(?<label>[^\]]+)\]\([^)]+\))", RegexOptions.Compiled)]
+    [GeneratedRegex(@"^!\[(?<alt>[^\]]*)\]\((?<url>[^)]+)\)$", RegexOptions.Compiled)]
+    private static partial Regex GetImagePattern();
+
+    [GeneratedRegex(@"(!\[[^\]]*\]\([^)]+\)|`[^`]+`|\*\*.+?\*\*|\*.+?\*|~~.+?~~|\[(?<label>[^\]]+)\]\([^)]+\))", RegexOptions.Compiled)]
     private static partial Regex GetCellInlinePattern();
 
-    public static List<TocEntry> Render(string markdown, RichTextBox box)
-    {
-        box.SuspendLayout();
-        box.Clear();
-        box.BackColor = Color.FromArgb(13, 17, 23);
+    [GeneratedRegex(@"^\[!(?<type>NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(?<rest>.*)$", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    private static partial Regex GetAlertHeaderPattern();
 
+    private sealed record TokenSpan(int Start, int Length, int ColorIndex, bool Bold, bool Italic);
+
+    private const string DividerLine = "────────────────────────────────────────────────────────";
+
+    /// <summary>
+    /// スレッドセーフかつ純粋インメモリで Markdown を RTF へ変換し、目次および座標同期トークンを生成する。
+    /// UI コントロールには一切触れずバックグラウンドスレッドから高速実行できる。
+    /// </summary>
+    public static RenderResult BuildRtf(
+        string markdown,
+        int clientWidthPx,
+        string fontFamily = "Yu Gothic UI",
+        bool isDarkTheme = true)
+    {
         var toc = new List<TocEntry>();
+        var tokens = new List<SyncToken>();
         var lines = SplitLines(markdown);
-        var inCode = false;
-        var codeLanguage = "";
+
+        // 入力中の再確保を抑えるため十分な初期容量を確保
+        var sb = new StringBuilder(Math.Max(1024, markdown.Length * 3));
+
+        // RTF ヘッダーおよびフォントテーブル
+        //   \f0: ユーザー選択フォント（本文・見出し）
+        //   \f1: Cascadia Mono（コードブロック）
+        //   \f2: Segoe UI（フォールバック）
+        //   \f3: Consolas（インラインコード・コンパクト行メトリクス）
+        sb.Append(@"{\rtf1\ansi\ansicpg932\deff0\nouicompat");
+        var safeFont = string.IsNullOrWhiteSpace(fontFamily) ? "Yu Gothic UI" : fontFamily;
+        sb.Append(@"{\fonttbl{\f0\fnil\fcharset128 ");
+        AppendEscapedRtf(sb, safeFont);
+        sb.Append(@";}{\f1\fnil\fcharset128 Cascadia Mono;}{\f2\fnil\fcharset0 Segoe UI;}{\f3\fnil\fcharset0 Consolas;}}");
+
+        if (isDarkTheme)
+        {
+            // ダークパレット（1〜9は既存配色を維持、10〜12はアラート用）
+            // 1: Body #E6EDF3, 2: Heading/Keyword/Note #79C0FF, 3: Border #30363D,
+            // 4: CodeBack #161B22, 5: Muted/Comment #8B949E, 6: Accent/String/Tip #7EE787,
+            // 7: HeaderBg #1F242C, 8: Number #FFA657, 9: InlineCodeBack #2D333B,
+            // 10: Important #D2A8FF, 11: Warning #D29922, 12: Caution #F85149
+            sb.Append(@"{\colortbl ;\red230\green237\blue243;\red121\green192\blue255;\red48\green54\blue61;\red22\green27\blue34;\red139\green148\blue158;\red126\green231\blue135;\red31\green36\blue44;\red255\green166\blue87;\red45\green51\blue59;\red210\green168\blue255;\red210\green153\blue34;\red248\green81\blue73;}");
+        }
+        else
+        {
+            // ライトパレット（1〜9は既存配色を維持、10〜12はアラート用）
+            // 1: Body #1F2328, 2: Heading/Keyword/Note #0969DA, 3: Border #D0D7DE,
+            // 4: CodeBack #F6F8FA, 5: Muted/Comment #656D76, 6: Accent/String/Tip #116329,
+            // 7: HeaderBg #EAEEF2, 8: Number #953800, 9: InlineCodeBack #E1E4E8,
+            // 10: Important #8250DF, 11: Warning #9A6700, 12: Caution #CF222E
+            sb.Append(@"{\colortbl ;\red31\green35\blue40;\red9\green105\blue218;\red208\green215\blue222;\red246\green248\blue250;\red101\green109\blue118;\red17\green99\blue41;\red234\green238\blue242;\red149\green56\blue0;\red225\green228\blue232;\red130\green80\blue223;\red154\green103\blue0;\red207\green34\blue46;}");
+        }
+
+        sb.Append(@"\viewkind4\uc1");
+        sb.Append("\n");
 
         for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
         {
             var line = lines[lineIndex];
             var trimmed = line.TrimStart();
 
+            // 1. コードブロック (``` ... ```)
             if (trimmed.StartsWith("```", StringComparison.Ordinal))
             {
-                if (!inCode) codeLanguage = line.Trim().TrimStart('`').Trim();
-                inCode = !inCode;
-                Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
+                var lang = trimmed.TrimStart('`').Trim();
+                var codeLines = new List<string>();
+                lineIndex++;
+                while (lineIndex < lines.Length)
+                {
+                    var nextLine = lines[lineIndex];
+                    if (nextLine.TrimStart().StartsWith("```", StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+                    codeLines.Add(nextLine);
+                    lineIndex++;
+                }
+
+                AppendCodeBlockRtf(sb, codeLines, lang, clientWidthPx, tokens);
                 continue;
             }
 
-            if (inCode)
-            {
-                AppendCodeLine(box, line, codeLanguage);
-                continue;
-            }
-
+            // 2. 空行
             if (string.IsNullOrWhiteSpace(line))
             {
-                Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
+                sb.Append(@"\pard\sa120\par").Append("\n");
                 continue;
             }
 
+            // 3. 見出し (# ～ ######)
             var heading = GetHeadingPattern().Match(line);
             if (heading.Success)
             {
                 var level = heading.Groups[1].Length;
-                var title = heading.Groups[2].Value;
-                toc.Add(new TocEntry(title, level, box.TextLength));
-                var size = level switch { 1 => 22f, 2 => 17f, _ => 13.5f };
-                AppendInline(box, title, HeadingColor, FontStyle.Bold, size);
-                Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
+                var rawTitle = heading.Groups[2].Value;
+                var cleanTitle = StripMarkdownSyntax(rawTitle);
+                var tocIdx = toc.Count;
+                toc.Add(new TocEntry(string.IsNullOrWhiteSpace(cleanTitle) ? rawTitle : cleanTitle, level, lineIndex));
+                tokens.Add(new SyncToken(SyncTokenKind.HeadingAnchor, "", TocIndex: tocIdx));
+
+                var fs = level switch { 1 => 44, 2 => 34, 3 => 28, 4 => 24, 5 => 21, _ => 20 };
+                var sbBefore = level switch { 1 => 240, 2 => 190, 3 => 150, 4 => 120, _ => 90 };
+                var saAfter = level switch { 1 => 160, 2 => 130, 3 => 110, 4 => 80, _ => 60 };
+                var colorIndex = level == 6 ? 5 : 2;
+
+                sb.Append(@"\pard\sb").Append(sbBefore).Append(@"\sa").Append(saAfter)
+                  .Append(@"\b\fs").Append(fs).Append(@"\cf").Append(colorIndex).Append(' ');
+                FormatInline(sb, rawTitle, colorIndex, tokens, fs, baseBold: true);
+                sb.Append(@"\b0\fs21\cf1\par").Append("\n");
                 continue;
             }
 
+            // 4. 水平区切り線 (---, ***, ___)
             if (GetDividerPattern().IsMatch(line.Trim()))
             {
-                Append(box, "────────────────────────────────────────\n", BorderColor, FontStyle.Regular, 9f);
+                sb.Append(@"\pard\sa140\sb140\cf3 ").Append(DividerLine).Append(@"\cf1\par").Append("\n");
+                AddSkipText(tokens, DividerLine);
                 continue;
             }
 
+            // 5. 引用および GitHub アラート (> ... / > [!NOTE] ...)
             if (trimmed.StartsWith('>'))
             {
-                AppendInline(box, "│  " + trimmed.TrimStart('>').TrimStart(), MutedColor, FontStyle.Italic, box.Font.Size);
-                Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
+                if (TryRenderQuoteOrAlert(lines, lineIndex, sb, clientWidthPx, tokens, out var consumedQuoteLines))
+                {
+                    lineIndex += consumedQuoteLines - 1;
+                    continue;
+                }
+            }
+
+            // 6. タスクリスト (- [ ] / - [x]) — 通常の箇条書きより先に判定
+            var task = GetTaskPattern().Match(line);
+            if (task.Success)
+            {
+                var isChecked = task.Groups[1].Value is "x" or "X";
+                var content = task.Groups[2].Value;
+                var nestLevel = Math.Min(6, CountIndentColumns(line) / 2);
+                var li = 360 + nestLevel * 240;
+                var glyphCode = isChecked ? @"\u9745?" : @"\u9744?";
+                var glyphChar = isChecked ? "\u2611" : "\u2610";
+                var glyphColor = isChecked ? 6 : 5;
+                var textColor = isChecked ? 5 : 1;
+
+                sb.Append(@"\pard\li").Append(li).Append(@"\fi-260\sa60\sb20\cf").Append(glyphColor)
+                  .Append(@"\b").Append(glyphCode).Append(@"  \b0\cf").Append(textColor).Append(' ');
+                AddSkipText(tokens, glyphChar);
+                FormatInline(sb, content, textColor, tokens);
+                sb.Append(@"\cf1\par").Append("\n");
                 continue;
             }
 
+            // 7. 箇条書きリスト (- ..., * ..., + ...) — ネスト対応
             var bullet = GetBulletPattern().Match(line);
             if (bullet.Success)
             {
-                Append(box, "  •  ", AccentColor, FontStyle.Bold, box.Font.Size);
-                AppendInline(box, bullet.Groups[2].Value, BodyColor, FontStyle.Regular, box.Font.Size);
-                Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
+                var nestLevel = Math.Min(6, CountIndentColumns(line) / 2);
+                var li = 360 + nestLevel * 240;
+                var (bulletRtf, bulletChar) = nestLevel switch
+                {
+                    0 => (@"\u8226?", "\u2022"),
+                    1 => (@"\u9702?", "\u25E6"),
+                    _ => (@"\u9642?", "\u25AA")
+                };
+
+                sb.Append(@"\pard\li").Append(li).Append(@"\fi-240\sa60\sb20\cf6\b")
+                  .Append(bulletRtf).Append(@"  \b0\cf1 ");
+                AddSkipText(tokens, bulletChar);
+                FormatInline(sb, bullet.Groups[2].Value, 1, tokens);
+                sb.Append(@"\par").Append("\n");
                 continue;
             }
 
+            // 8. 番号付きリスト (1. ...) — ネスト対応
             var numbered = GetNumberedPattern().Match(line);
             if (numbered.Success)
             {
-                Append(box, "  " + numbered.Groups[1].Value + "  ", AccentColor, FontStyle.Bold, box.Font.Size);
-                AppendInline(box, numbered.Groups[2].Value, BodyColor, FontStyle.Regular, box.Font.Size);
-                Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
+                var num = numbered.Groups[1].Value;
+                var nestLevel = Math.Min(6, CountIndentColumns(line) / 2);
+                var li = 400 + nestLevel * 240;
+
+                sb.Append(@"\pard\li").Append(li).Append(@"\fi-280\sa60\sb20\cf6\b ");
+                AppendEscapedRtf(sb, num);
+                AddSkipText(tokens, num);
+                sb.Append(@"  \b0\cf1 ");
+                FormatInline(sb, numbered.Groups[2].Value, 1, tokens);
+                sb.Append(@"\par").Append("\n");
                 continue;
             }
 
-            // Robust Markdown Table parsing
-            if (TryRenderTable(lines, lineIndex, box, out var consumedLines))
+            // 9. Markdown テーブル
+            if (TryRenderTable(lines, lineIndex, sb, clientWidthPx, tokens, out var consumedLines))
             {
                 lineIndex += consumedLines - 1;
                 continue;
             }
 
-            if (trimmed.StartsWith('|') || trimmed.StartsWith('｜'))
-            {
-                AppendInline(box, line, CodeColor, FontStyle.Regular, 9.5f);
-                Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
-                continue;
-            }
-
-            AppendInline(box, line, BodyColor, FontStyle.Regular, box.Font.Size);
-            Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
+            // 10. 通常段落
+            sb.Append(@"\pard\sa120\sb20\fs21\cf1 ");
+            FormatInline(sb, line, 1, tokens);
+            sb.Append(@"\par").Append("\n");
         }
 
-        box.Select(0, 0);
-        box.ResumeLayout();
-        return toc;
+        sb.Append(@"\pard\par}");
+        return new RenderResult(sb.ToString(), toc, tokens);
+    }
+
+    /// <summary>
+    /// 互換用エントリーポイント。
+    /// </summary>
+    public static List<TocEntry> Render(
+        string markdown,
+        RichTextBox box,
+        string fontFamily = "Yu Gothic UI",
+        bool isDarkTheme = true)
+    {
+        var result = BuildRtf(markdown, box.ClientSize.Width, fontFamily, isDarkTheme);
+        box.Rtf = result.Rtf;
+        return result.Toc;
+    }
+
+    private static int CountIndentColumns(string line)
+    {
+        var cols = 0;
+        for (var i = 0; i < line.Length; i++)
+        {
+            if (line[i] == ' ') cols++;
+            else if (line[i] == '\t') cols += 4;
+            else break;
+        }
+        return cols;
+    }
+
+    private static void AddSkipText(List<SyncToken> tokens, string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        var cleaned = text.Replace("\r", "", StringComparison.Ordinal);
+        if (cleaned.IndexOf('\n') >= 0)
+        {
+            foreach (var part in cleaned.Split('\n'))
+            {
+                if (!string.IsNullOrWhiteSpace(part))
+                {
+                    tokens.Add(new SyncToken(SyncTokenKind.SkipText, part));
+                }
+            }
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(cleaned))
+        {
+            tokens.Add(new SyncToken(SyncTokenKind.SkipText, cleaned));
+        }
     }
 
     private static string[] SplitLines(string text)
@@ -186,6 +340,355 @@ internal static partial class MarkdownRenderer
         return list.ToArray();
     }
 
+    private static void AppendEscapedRtf(StringBuilder sb, string text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '\\')
+            {
+                sb.Append(@"\\");
+            }
+            else if (c == '{')
+            {
+                sb.Append(@"\{");
+            }
+            else if (c == '}')
+            {
+                sb.Append(@"\}");
+            }
+            else if (c == '\r')
+            {
+                // CR はスキップ
+            }
+            else if (c == '\n')
+            {
+                sb.Append(@"\line ");
+            }
+            else if (c > 127)
+            {
+                sb.Append(@"\u").Append((short)c).Append('?');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+    }
+
+    private static void FormatInline(
+        StringBuilder sb,
+        string text,
+        int baseColorIndex,
+        List<SyncToken> tokens,
+        int baseFontSizeHalfPt = 21,
+        bool baseBold = false)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        var cursor = 0;
+        foreach (Match m in GetInlinePattern().Matches(text))
+        {
+            if (m.Index > cursor)
+            {
+                var plain = text[cursor..m.Index];
+                AppendEscapedRtf(sb, plain);
+                AddSkipText(tokens, plain);
+            }
+
+            var val = m.Value;
+            if (val.StartsWith("![", StringComparison.Ordinal))
+            {
+                var im = GetImagePattern().Match(val);
+                if (im.Success)
+                {
+                    var alt = im.Groups["alt"].Value.Trim();
+                    var label = string.IsNullOrEmpty(alt) ? "[画像]" : $"[画像: {alt}]";
+                    sb.Append(@"\cf5 ");
+                    AppendEscapedRtf(sb, label);
+                    sb.Append(@"\cf").Append(baseColorIndex).Append(' ');
+                    AddSkipText(tokens, label);
+                }
+                else
+                {
+                    AppendEscapedRtf(sb, val);
+                    AddSkipText(tokens, val);
+                }
+            }
+            else if (val.StartsWith("**", StringComparison.Ordinal) && val.EndsWith("**", StringComparison.Ordinal))
+            {
+                var inner = val[2..^2];
+                if (!baseBold) sb.Append(@"\b ");
+                AppendEscapedRtf(sb, inner);
+                if (!baseBold) sb.Append(@"\b0 ");
+                AddSkipText(tokens, inner);
+            }
+            else if (val.StartsWith('*') && val.EndsWith('*'))
+            {
+                var inner = val[1..^1];
+                sb.Append(@"\i ");
+                AppendEscapedRtf(sb, inner);
+                sb.Append(@"\i0 ");
+                AddSkipText(tokens, inner);
+            }
+            else if (val.StartsWith("~~", StringComparison.Ordinal) && val.EndsWith("~~", StringComparison.Ordinal))
+            {
+                var inner = val[2..^2];
+                sb.Append(@"\strike\cf5 ");
+                AppendEscapedRtf(sb, inner);
+                sb.Append(@"\strike0\cf").Append(baseColorIndex).Append(' ');
+                AddSkipText(tokens, inner);
+            }
+            else if (val.StartsWith('`') && val.EndsWith('`'))
+            {
+                // 角丸ピルバッジ用インラインコード（Consolas 9pt、前後スペース1文字のパディング）
+                var code = val[1..^1];
+                if (baseBold) sb.Append(@"\b0");
+                sb.Append(@"\f3\fs18\cf6  ");
+                AppendEscapedRtf(sb, code);
+                sb.Append(@" \cf").Append(baseColorIndex).Append(@"\f0\fs").Append(baseFontSizeHalfPt);
+                if (baseBold) sb.Append(@"\b");
+                sb.Append(' ');
+                tokens.Add(new SyncToken(SyncTokenKind.InlineBadge, " " + code + " ", Extra: code));
+            }
+            else
+            {
+                var lm = GetLinkPattern().Match(val);
+                if (lm.Success)
+                {
+                    var label = lm.Groups["label"].Value;
+                    var url = lm.Groups["url"].Value.Trim();
+                    sb.Append(@"\cf2\ul ");
+                    AppendEscapedRtf(sb, label);
+                    sb.Append(@"\ul0\cf").Append(baseColorIndex).Append(' ');
+                    tokens.Add(new SyncToken(SyncTokenKind.Hyperlink, label, Extra: url));
+                }
+                else
+                {
+                    AppendEscapedRtf(sb, val);
+                    AddSkipText(tokens, val);
+                }
+            }
+
+            cursor = m.Index + m.Length;
+        }
+
+        if (cursor < text.Length)
+        {
+            var tail = text[cursor..];
+            AppendEscapedRtf(sb, tail);
+            AddSkipText(tokens, tail);
+        }
+    }
+
+    private static bool TryRenderQuoteOrAlert(
+        string[] lines,
+        int startLine,
+        StringBuilder sb,
+        int clientWidthPx,
+        List<SyncToken> tokens,
+        out int consumedLines)
+    {
+        var firstRaw = lines[startLine].TrimStart().TrimStart('>').TrimStart();
+        var alertMatch = GetAlertHeaderPattern().Match(firstRaw);
+
+        if (!alertMatch.Success)
+        {
+            // 通常引用行
+            sb.Append(@"\pard\li360\sa100\sb40\i\cf5\u9474?  \cf1 ");
+            AddSkipText(tokens, "\u2502");
+            FormatInline(sb, firstRaw, 1, tokens);
+            sb.Append(@"\i0\par").Append("\n");
+            consumedLines = 1;
+            return true;
+        }
+
+        // GitHub アラート: 連続する > 行をまとめて収集
+        var quoteContents = new List<string>();
+        var rest = alertMatch.Groups["rest"].Value.Trim();
+        if (!string.IsNullOrEmpty(rest))
+        {
+            quoteContents.Add(rest);
+        }
+
+        var nextLine = startLine + 1;
+        while (nextLine < lines.Length)
+        {
+            var trimmedNext = lines[nextLine].TrimStart();
+            if (!trimmedNext.StartsWith('>')) break;
+            quoteContents.Add(trimmedNext.TrimStart('>').TrimStart());
+            nextLine++;
+        }
+
+        consumedLines = nextLine - startLine;
+
+        var alertType = alertMatch.Groups["type"].Value.ToUpperInvariant();
+        var (colorIndex, label) = alertType switch
+        {
+            "TIP" => (6, "TIP"),
+            "IMPORTANT" => (10, "IMPORTANT"),
+            "WARNING" => (11, "WARNING"),
+            "CAUTION" => (12, "CAUTION"),
+            _ => (2, "NOTE")
+        };
+
+        var widthPx = Math.Max(240, clientWidthPx - 36);
+        var blockTwips = widthPx * 15;
+
+        sb.Append(@"\pard\sa120\sb100\trowd\trgaph140\trleft100");
+        sb.Append(@"\clcbpat4\clbrdrt\brdrs\brdrw10\brdrcf3\clbrdrb\brdrs\brdrw10\brdrcf3\clbrdrr\brdrs\brdrw10\brdrcf3");
+        sb.Append(@"\clbrdrl\brdrs\brdrw45\brdrcf").Append(colorIndex);
+        sb.Append(@"\cellx").Append(blockTwips).Append("\n");
+
+        var headerText = $"\u25CF {label}";
+        sb.Append(@"\pard\intbl\ql\b\cf").Append(colorIndex).Append(@"\fs20 ");
+        AppendEscapedRtf(sb, headerText);
+        AddSkipText(tokens, headerText);
+        sb.Append(@"\b0\cf1\fs21");
+
+        for (var i = 0; i < quoteContents.Count; i++)
+        {
+            sb.Append(@"\line ");
+            var qLine = quoteContents[i];
+            if (string.IsNullOrWhiteSpace(qLine)) continue;
+
+            var innerHeading = GetHeadingPattern().Match(qLine);
+            if (innerHeading.Success)
+            {
+                sb.Append(@"\b ");
+                FormatInline(sb, innerHeading.Groups[2].Value, 1, tokens, baseFontSizeHalfPt: 21, baseBold: true);
+                sb.Append(@"\b0 ");
+            }
+            else
+            {
+                FormatInline(sb, qLine, 1, tokens);
+            }
+        }
+
+        sb.Append(@"\cell\row").Append("\n");
+        sb.Append(@"\pard\sa100\par").Append("\n");
+        return true;
+    }
+
+    private static void AppendCodeBlockRtf(
+        StringBuilder sb,
+        IReadOnlyList<string> lines,
+        string language,
+        int clientWidthPx,
+        List<SyncToken> tokens)
+    {
+        // クライアント幅に合わせて動的に幅を算出 (1px = 15 twips @ 96 DPI)
+        var widthPx = Math.Max(240, clientWidthPx - 36);
+        var blockTwips = widthPx * 15;
+
+        sb.Append(@"\pard\sa140\sb100\trowd\trgaph108\trleft100");
+        sb.Append(@"\clcbpat4\clbrdrt\brdrs\brdrw15\brdrcf3\clbrdrb\brdrs\brdrw15\brdrcf3\clbrdrl\brdrs\brdrw15\brdrcf3\clbrdrr\brdrs\brdrw15\brdrcf3");
+        sb.Append(@"\cellx").Append(blockTwips).Append("\n");
+
+        var hasLang = !string.IsNullOrWhiteSpace(language);
+        if (hasLang)
+        {
+            var langLower = language.ToLowerInvariant();
+            sb.Append(@"\pard\intbl\ql\f1\fs16\cf5  ");
+            AppendEscapedRtf(sb, langLower);
+            AddSkipText(tokens, langLower);
+            sb.Append(@"\line ");
+        }
+        else
+        {
+            sb.Append(@"\pard\intbl\ql ");
+        }
+
+        var effectiveLines = lines.Count > 0 ? lines : new[] { "" };
+        for (var i = 0; i < effectiveLines.Count; i++)
+        {
+            var codeLine = effectiveLines[i];
+            sb.Append(@"\f1\fs19  ");
+            HighlightCodeLineToRtf(sb, codeLine);
+            AddSkipText(tokens, codeLine);
+            if (i < effectiveLines.Count - 1)
+            {
+                sb.Append(@"\line ");
+            }
+        }
+
+        sb.Append(@"\cell\row").Append("\n");
+        sb.Append(@"\pard\sa100\par").Append("\n");
+    }
+
+    private static void HighlightCodeLineToRtf(StringBuilder sb, string line)
+    {
+        if (string.IsNullOrEmpty(line))
+        {
+            sb.Append(' ');
+            return;
+        }
+
+        var tokens = new List<TokenSpan>();
+
+        foreach (Match m in GetCommentPattern().Matches(line))
+        {
+            tokens.Add(new TokenSpan(m.Index, m.Length, 5, false, true)); // 5: Comment
+        }
+
+        foreach (Match m in GetStringPattern().Matches(line))
+        {
+            if (!tokens.Exists(t => m.Index >= t.Start && m.Index < t.Start + t.Length))
+            {
+                tokens.Add(new TokenSpan(m.Index, m.Length, 6, false, false)); // 6: String
+            }
+        }
+
+        foreach (Match m in GetKeywordPattern().Matches(line))
+        {
+            if (!tokens.Exists(t => m.Index >= t.Start && m.Index < t.Start + t.Length))
+            {
+                tokens.Add(new TokenSpan(m.Index, m.Length, 2, true, false)); // 2: Keyword
+            }
+        }
+
+        foreach (Match m in GetNumberPattern().Matches(line))
+        {
+            if (!tokens.Exists(t => m.Index >= t.Start && m.Index < t.Start + t.Length))
+            {
+                tokens.Add(new TokenSpan(m.Index, m.Length, 8, false, false)); // 8: Number
+            }
+        }
+
+        tokens.Sort((a, b) => a.Start.CompareTo(b.Start));
+
+        var cursor = 0;
+        foreach (var tok in tokens)
+        {
+            if (tok.Start < cursor) continue;
+            if (tok.Start > cursor)
+            {
+                sb.Append(@"\cf1 ");
+                AppendEscapedRtf(sb, line.Substring(cursor, tok.Start - cursor));
+            }
+
+            var text = line.Substring(tok.Start, tok.Length);
+            sb.Append(@"\cf").Append(tok.ColorIndex);
+            if (tok.Bold) sb.Append(@"\b ");
+            if (tok.Italic) sb.Append(@"\i ");
+            if (!tok.Bold && !tok.Italic) sb.Append(' ');
+
+            AppendEscapedRtf(sb, text);
+
+            if (tok.Bold) sb.Append(@"\b0 ");
+            if (tok.Italic) sb.Append(@"\i0 ");
+            sb.Append(@"\cf1 ");
+
+            cursor = tok.Start + tok.Length;
+        }
+
+        if (cursor < line.Length)
+        {
+            sb.Append(@"\cf1 ");
+            AppendEscapedRtf(sb, line.Substring(cursor));
+        }
+    }
+
     private enum TableAlignment { Left, Center, Right }
 
     private static bool IsSeparatorCell(string cell)
@@ -208,21 +711,24 @@ internal static partial class MarkdownRenderer
         return hasHyphen;
     }
 
-    private static bool TryRenderTable(string[] lines, int startLine, RichTextBox box, out int consumedLines)
+    private static bool TryRenderTable(
+        string[] lines,
+        int startLine,
+        StringBuilder sb,
+        int clientWidthPx,
+        List<SyncToken> tokens,
+        out int consumedLines)
     {
         consumedLines = 0;
         if (startLine + 1 >= lines.Length) return false;
 
-        // Try splitting header and separator rows
         if (!TrySplitTableCells(lines[startLine], out var headers) ||
             !TrySplitTableCells(lines[startLine + 1], out var separators))
             return false;
 
-        // Check if second row is a valid separator row
         if (headers.Count == 0 || separators.Count == 0) return false;
         if (!separators.All(IsSeparatorCell)) return false;
 
-        // Determine column count
         var columnCount = Math.Max(headers.Count, separators.Count);
         while (headers.Count < columnCount) headers.Add("");
         while (separators.Count < columnCount) separators.Add("---");
@@ -246,14 +752,190 @@ internal static partial class MarkdownRenderer
             nextLine++;
         }
 
-        var rtfTable = BuildTableRtf(headers, rows, alignments);
-        box.Select(box.TextLength, 0);
-        box.SelectedRtf = rtfTable;
-        box.Select(box.TextLength, 0);
-        Append(box, "\n", BodyColor, FontStyle.Regular, box.Font.Size);
-
+        AppendTableRtf(sb, headers, rows, alignments, clientWidthPx, tokens);
         consumedLines = nextLine - startLine;
         return true;
+    }
+
+    private static void AppendTableRtf(
+        StringBuilder sb,
+        IReadOnlyList<string> headers,
+        IReadOnlyList<IReadOnlyList<string>> rows,
+        IReadOnlyList<TableAlignment> alignments,
+        int clientWidthPx,
+        List<SyncToken> tokens)
+    {
+        var columnCount = headers.Count;
+        var widths = new int[columnCount];
+        for (var c = 0; c < columnCount; c++)
+        {
+            widths[c] = Math.Max(4, DisplayWidth(StripMarkdownSyntax(headers[c])));
+            foreach (var r in rows)
+            {
+                if (c < r.Count)
+                    widths[c] = Math.Max(widths[c], DisplayWidth(StripMarkdownSyntax(r[c])));
+            }
+        }
+
+        var cellx = new int[columnCount];
+        var running = 100;
+        var maxTableWidthTwips = Math.Max(3000, (clientWidthPx - 36) * 15);
+        var avgColTwips = maxTableWidthTwips / columnCount;
+
+        for (var c = 0; c < columnCount; c++)
+        {
+            var colTwips = Math.Clamp(widths[c] * 165, 1200, Math.Max(3500, avgColTwips));
+            running += colTwips;
+            cellx[c] = running;
+        }
+
+        // ヘッダー行
+        sb.Append(@"\pard\sa40\sb100\trowd\trgaph108\trleft100");
+        for (var c = 0; c < columnCount; c++)
+        {
+            sb.Append(@"\clcbpat7\clbrdrt\brdrs\brdrw15\brdrcf3\clbrdrb\brdrs\brdrw15\brdrcf3\clbrdrl\brdrs\brdrw15\brdrcf3\clbrdrr\brdrs\brdrw15\brdrcf3\cellx").Append(cellx[c]);
+        }
+        sb.Append("\n");
+
+        for (var c = 0; c < columnCount; c++)
+        {
+            var alignCmd = alignments[c] switch
+            {
+                TableAlignment.Center => @"\qc",
+                TableAlignment.Right => @"\qr",
+                _ => @"\ql"
+            };
+            sb.Append(@"\pard\intbl").Append(alignCmd).Append(@"\b\cf2\fs21 ");
+            FormatCellContent(sb, headers[c], isHeader: true, tokens);
+            sb.Append(@"\b0\cell ");
+        }
+        sb.Append(@"\row").Append("\n");
+
+        // データ行
+        for (var r = 0; r < rows.Count; r++)
+        {
+            var row = rows[r];
+            sb.Append(@"\trowd\trgaph108\trleft100");
+            for (var c = 0; c < columnCount; c++)
+            {
+                sb.Append(@"\clcbpat4\clbrdrt\brdrs\brdrw15\brdrcf3\clbrdrb\brdrs\brdrw15\brdrcf3\clbrdrl\brdrs\brdrw15\brdrcf3\clbrdrr\brdrs\brdrw15\brdrcf3\cellx").Append(cellx[c]);
+            }
+            sb.Append("\n");
+
+            for (var c = 0; c < columnCount; c++)
+            {
+                var alignCmd = alignments[c] switch
+                {
+                    TableAlignment.Center => @"\qc",
+                    TableAlignment.Right => @"\qr",
+                    _ => @"\ql"
+                };
+                sb.Append(@"\pard\intbl").Append(alignCmd).Append(@"\cf1\fs21 ");
+                var text = c < row.Count ? row[c] : "";
+                FormatCellContent(sb, text, isHeader: false, tokens);
+                sb.Append(@"\cell ");
+            }
+            sb.Append(@"\row").Append("\n");
+        }
+
+        sb.Append(@"\pard\sa120\par").Append("\n");
+    }
+
+    private static void FormatCellContent(StringBuilder sb, string raw, bool isHeader, List<SyncToken> tokens)
+    {
+        var trimmed = raw.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return;
+
+        var baseColorCmd = isHeader ? @"\cf2" : @"\cf1";
+        var cursor = 0;
+        foreach (Match m in GetCellInlinePattern().Matches(trimmed))
+        {
+            if (m.Index > cursor)
+            {
+                var plain = trimmed[cursor..m.Index];
+                AppendEscapedRtf(sb, plain);
+                AddSkipText(tokens, plain);
+            }
+
+            var val = m.Value;
+            if (val.StartsWith("![", StringComparison.Ordinal))
+            {
+                var im = GetImagePattern().Match(val);
+                if (im.Success)
+                {
+                    var alt = im.Groups["alt"].Value.Trim();
+                    var label = string.IsNullOrEmpty(alt) ? "[画像]" : $"[画像: {alt}]";
+                    sb.Append(@"\cf5 ");
+                    AppendEscapedRtf(sb, label);
+                    sb.Append(baseColorCmd).Append(' ');
+                    AddSkipText(tokens, label);
+                }
+                else
+                {
+                    AppendEscapedRtf(sb, val);
+                    AddSkipText(tokens, val);
+                }
+            }
+            else if (val.StartsWith('`') && val.EndsWith('`'))
+            {
+                // テーブル内インラインコードは SkipText として記録し、本文の角丸バッジ誤検出を防ぐ
+                var codeText = val[1..^1];
+                sb.Append(@"\f3\fs18\highlight9\cf6  ");
+                AppendEscapedRtf(sb, codeText);
+                sb.Append(@" \highlight0").Append(baseColorCmd).Append(@"\f0\fs21 ");
+                AddSkipText(tokens, " " + codeText + " ");
+            }
+            else if (val.StartsWith("**", StringComparison.Ordinal) && val.EndsWith("**", StringComparison.Ordinal))
+            {
+                var boldText = val[2..^2];
+                if (!isHeader) sb.Append(@"\b ");
+                AppendEscapedRtf(sb, boldText);
+                if (!isHeader) sb.Append(@"\b0 ");
+                AddSkipText(tokens, boldText);
+            }
+            else if (val.StartsWith('*') && val.EndsWith('*'))
+            {
+                var italicText = val[1..^1];
+                sb.Append(@"\i ");
+                AppendEscapedRtf(sb, italicText);
+                sb.Append(@"\i0 ");
+                AddSkipText(tokens, italicText);
+            }
+            else if (val.StartsWith("~~", StringComparison.Ordinal) && val.EndsWith("~~", StringComparison.Ordinal))
+            {
+                var strikeText = val[2..^2];
+                sb.Append(@"\strike\cf5 ");
+                AppendEscapedRtf(sb, strikeText);
+                sb.Append(@"\strike0").Append(baseColorCmd).Append(' ');
+                AddSkipText(tokens, strikeText);
+            }
+            else
+            {
+                var linkMatch = GetLinkPattern().Match(val);
+                if (linkMatch.Success)
+                {
+                    var label = linkMatch.Groups["label"].Value;
+                    var url = linkMatch.Groups["url"].Value.Trim();
+                    sb.Append(@"\cf2\ul ");
+                    AppendEscapedRtf(sb, label);
+                    sb.Append(@"\ul0").Append(baseColorCmd).Append(' ');
+                    tokens.Add(new SyncToken(SyncTokenKind.Hyperlink, label, Extra: url));
+                }
+                else
+                {
+                    AppendEscapedRtf(sb, val);
+                    AddSkipText(tokens, val);
+                }
+            }
+            cursor = m.Index + m.Length;
+        }
+
+        if (cursor < trimmed.Length)
+        {
+            var tail = trimmed[cursor..];
+            AppendEscapedRtf(sb, tail);
+            AddSkipText(tokens, tail);
+        }
     }
 
     private static bool TrySplitTableCells(string line, out List<string> cells)
@@ -262,13 +944,10 @@ internal static partial class MarkdownRenderer
         var trimmed = line.Trim();
         if (string.IsNullOrEmpty(trimmed)) return false;
 
-        // Line must contain at least one pipe (half-width or full-width)
         if (!trimmed.Contains('|') && !trimmed.Contains('｜')) return false;
 
-        // Normalize full-width pipes to standard pipes
         var normalized = trimmed.Replace('｜', '|');
 
-        // Remove leading and trailing pipes if present
         var span = normalized.AsSpan();
         if (span.StartsWith("|")) span = span[1..];
         if (span.EndsWith("|") && (span.Length == 1 || span[^2] != '\\')) span = span[..^1];
@@ -310,6 +989,15 @@ internal static partial class MarkdownRenderer
         var val = GetCellInlinePattern().Replace(text, m =>
         {
             var s = m.Value;
+            if (s.StartsWith("![", StringComparison.Ordinal))
+            {
+                var im = GetImagePattern().Match(s);
+                if (im.Success)
+                {
+                    var alt = im.Groups["alt"].Value.Trim();
+                    return string.IsNullOrEmpty(alt) ? "[画像]" : $"[画像: {alt}]";
+                }
+            }
             if (s.StartsWith('`') && s.EndsWith('`')) return s[1..^1];
             if (s.StartsWith("**", StringComparison.Ordinal) && s.EndsWith("**", StringComparison.Ordinal)) return s[2..^2];
             if (s.StartsWith('*') && s.EndsWith('*')) return s[1..^1];
@@ -340,229 +1028,5 @@ internal static partial class MarkdownRenderer
                 >= 0x1F300 and <= 0x1FAFF ? 2 : 1;
         }
         return width;
-    }
-
-    private static string EscapeRtf(string text)
-    {
-        if (string.IsNullOrEmpty(text)) return "";
-        var sb = new StringBuilder();
-        for (var i = 0; i < text.Length; i++)
-        {
-            var c = text[i];
-            if (c == '\\') sb.Append(@"\\");
-            else if (c == '{') sb.Append(@"\{");
-            else if (c == '}') sb.Append(@"\}");
-            else sb.Append(c);
-        }
-        return sb.ToString();
-    }
-
-    private static string FormatCellContent(string raw, bool isHeader)
-    {
-        var trimmed = raw.Trim();
-        if (string.IsNullOrEmpty(trimmed)) return "";
-
-        var baseColorCmd = isHeader ? @"\cf2" : @"\cf1";
-        var sb = new StringBuilder();
-        var cursor = 0;
-        foreach (Match m in GetCellInlinePattern().Matches(trimmed))
-        {
-            if (m.Index > cursor)
-                sb.Append(EscapeRtf(trimmed[cursor..m.Index]));
-
-            var val = m.Value;
-            if (val.StartsWith('`') && val.EndsWith('`'))
-            {
-                var codeText = val[1..^1];
-                sb.Append(@"\f1\cf6 ").Append(EscapeRtf(codeText)).Append(@"\f0").Append(baseColorCmd).Append(' ');
-            }
-            else if (val.StartsWith("**", StringComparison.Ordinal) && val.EndsWith("**", StringComparison.Ordinal))
-            {
-                var boldText = val[2..^2];
-                sb.Append(@"\b ").Append(EscapeRtf(boldText)).Append(@"\b0 ");
-            }
-            else if (val.StartsWith('*') && val.EndsWith('*'))
-            {
-                var italicText = val[1..^1];
-                sb.Append(@"\i ").Append(EscapeRtf(italicText)).Append(@"\i0 ");
-            }
-            else if (val.StartsWith("~~", StringComparison.Ordinal) && val.EndsWith("~~", StringComparison.Ordinal))
-            {
-                var strikeText = val[2..^2];
-                sb.Append(@"\strike\cf8 ").Append(EscapeRtf(strikeText)).Append(@"\strike0").Append(baseColorCmd).Append(' ');
-            }
-            else
-            {
-                var linkMatch = GetLinkPattern().Match(val);
-                if (linkMatch.Success)
-                {
-                    var label = linkMatch.Groups["label"].Value;
-                    sb.Append(@"\cf7\ul ").Append(EscapeRtf(label)).Append(@"\ul0").Append(baseColorCmd).Append(' ');
-                }
-                else
-                {
-                    sb.Append(EscapeRtf(val));
-                }
-            }
-            cursor = m.Index + m.Length;
-        }
-
-        if (cursor < trimmed.Length)
-            sb.Append(EscapeRtf(trimmed[cursor..]));
-
-        return sb.ToString();
-    }
-
-    private static string BuildTableRtf(
-        IReadOnlyList<string> headers,
-        IReadOnlyList<IReadOnlyList<string>> rows,
-        IReadOnlyList<TableAlignment> alignments)
-    {
-        var columnCount = headers.Count;
-        var widths = new int[columnCount];
-        for (var c = 0; c < columnCount; c++)
-        {
-            widths[c] = Math.Max(4, DisplayWidth(StripMarkdownSyntax(headers[c])));
-            foreach (var r in rows)
-            {
-                if (c < r.Count)
-                    widths[c] = Math.Max(widths[c], DisplayWidth(StripMarkdownSyntax(r[c])));
-            }
-        }
-
-        // Calculate twip column boundaries (cellx)
-        // 1 pt = 20 twips; ~165 twips per character display width
-        // Min 1500 twips (~100 px), max 5500 twips (~366 px)
-        var cellx = new int[columnCount];
-        var running = 100; // left margin twips
-        for (var c = 0; c < columnCount; c++)
-        {
-            var colTwips = Math.Clamp(widths[c] * 165, 1500, 5500);
-            running += colTwips;
-            cellx[c] = running;
-        }
-
-        var rtf = new StringBuilder();
-        rtf.Append(@"{\rtf1\ansi\ansicpg932\deff0\nouicompat");
-        rtf.Append(@"{\fonttbl{\f0\fnil\fcharset128 Segoe UI;}{\f1\fnil\fcharset128 Cascadia Mono;}}");
-        // Colors:
-        // 1: BodyColor #E6EDF3 (\red230\green237\blue243)
-        // 2: HeaderTextColor #7EE787 (\red126\green231\blue135)
-        // 3: BorderColor #484F58 (\red72\green79\blue88)
-        // 4: HeaderBg #161B22 (\red22\green27\blue34)
-        // 5: CellBg #0D1117 (\red13\green17\blue23)
-        // 6: CodeColor #A5D6FF (\red165\green214\blue255)
-        // 7: LinkColor #79C0FF (\red121\green192\blue255)
-        // 8: MutedColor #8B949E (\red139\green148\blue158)
-        rtf.Append(@"{\colortbl ;\red230\green237\blue243;\red126\green231\blue135;\red72\green79\blue88;\red22\green27\blue34;\red13\green17\blue23;\red165\green214\blue255;\red121\green192\blue255;\red139\green148\blue158;}");
-        rtf.Append("\n");
-
-        void AppendRow(IReadOnlyList<string> cells, bool isHeader)
-        {
-            rtf.Append(@"\trowd\trgaph108\trleft100");
-            rtf.Append(@"\trbrdrt\brdrs\brdrw20\brdrcf3\trbrdrb\brdrs\brdrw20\brdrcf3\trbrdrl\brdrs\brdrw20\brdrcf3\trbrdrr\brdrs\brdrw20\brdrcf3\trbrdrh\brdrs\brdrw20\brdrcf3\trbrdrv\brdrs\brdrw20\brdrcf3");
-
-            var bgIndex = isHeader ? 4 : 5;
-            for (var c = 0; c < columnCount; c++)
-            {
-                rtf.Append(@"\clcbpat").Append(bgIndex);
-                rtf.Append(@"\clbrdrt\brdrs\brdrw20\brdrcf3\clbrdrl\brdrs\brdrw20\brdrcf3\clbrdrb\brdrs\brdrw20\brdrcf3\clbrdrr\brdrs\brdrw20\brdrcf3");
-                rtf.Append(@"\cellx").Append(cellx[c]);
-            }
-            rtf.Append("\n");
-
-            for (var c = 0; c < columnCount; c++)
-            {
-                var align = c < alignments.Count ? alignments[c] : TableAlignment.Left;
-                var alignCmd = align switch
-                {
-                    TableAlignment.Right => @"\qr",
-                    TableAlignment.Center => @"\qc",
-                    _ => @"\ql"
-                };
-
-                var rawContent = c < cells.Count ? cells[c] : "";
-                var formatted = FormatCellContent(rawContent, isHeader);
-
-                if (isHeader)
-                {
-                    rtf.Append(alignCmd).Append(@"\b\cf2\fs21 ").Append(formatted).Append(@"\b0\cell ");
-                }
-                else
-                {
-                    rtf.Append(alignCmd).Append(@"\cf1\fs21 ").Append(formatted).Append(@"\cell ");
-                }
-            }
-            rtf.Append(@"\row").Append("\n");
-        }
-
-        AppendRow(headers, isHeader: true);
-        foreach (var row in rows)
-        {
-            AppendRow(row, isHeader: false);
-        }
-
-        rtf.Append("}");
-        return rtf.ToString();
-    }
-
-    private static void AppendCodeLine(RichTextBox box, string line, string language)
-    {
-        var start = box.TextLength;
-        Append(box, "  " + line + "\n", CodeColor, FontStyle.Regular, 9.5f, CodeBack);
-        var offset = start + 2;
-        ColorMatches(box, offset, line, GetCommentPattern(), MutedColor, FontStyle.Italic, 9.5f, CodeBack);
-        ColorMatches(box, offset, line, GetStringPattern(), AccentColor, FontStyle.Regular, 9.5f, CodeBack);
-        ColorMatches(box, offset, line, GetKeywordPattern(), HeadingColor, FontStyle.Bold, 9.5f, CodeBack);
-        box.Select(box.TextLength, 0);
-    }
-
-    private static void AppendInline(RichTextBox box, string text, Color color, FontStyle style, float size)
-    {
-        var cursor = 0;
-        foreach (Match match in GetInlinePattern().Matches(text))
-        {
-            if (match.Index > cursor) Append(box, text[cursor..match.Index], color, style, size);
-            var value = match.Value;
-            if (value.StartsWith("**", StringComparison.Ordinal) && value.EndsWith("**", StringComparison.Ordinal))
-                Append(box, value[2..^2], color, style | FontStyle.Bold, size);
-            else if (value.StartsWith("~~", StringComparison.Ordinal))
-                Append(box, value[2..^2], MutedColor, style, size);
-            else if (value.StartsWith('`'))
-                Append(box, value[1..^1], AccentColor, FontStyle.Regular, 9.5f, CodeBack);
-            else if (value.StartsWith('*'))
-                Append(box, value[1..^1], color, style | FontStyle.Italic, size);
-            else
-            {
-                var link = GetLinkPattern().Match(value);
-                Append(box, link.Success ? link.Groups["label"].Value : value, LinkColor, style | FontStyle.Underline, size);
-            }
-            cursor = match.Index + match.Length;
-        }
-        if (cursor < text.Length) Append(box, text[cursor..], color, style, size);
-    }
-
-    private static void Append(RichTextBox box, string text, Color color, FontStyle style, float size, Color? background = null, string? fontFamily = null)
-    {
-        if (text.Length == 0) return;
-        var start = box.TextLength;
-        box.AppendText(text);
-        box.Select(start, text.Length);
-        box.SelectionColor = color;
-        box.SelectionFont = GetCachedFont(fontFamily ?? box.Font.FontFamily.Name, size, style);
-        box.SelectionBackColor = background ?? box.BackColor;
-        box.Select(box.TextLength, 0);
-    }
-
-    private static void ColorMatches(RichTextBox box, int baseOffset, string text, Regex regex, Color color, FontStyle style, float size, Color background)
-    {
-        foreach (Match match in regex.Matches(text))
-        {
-            if (match.Length == 0) continue;
-            box.Select(baseOffset + match.Index, match.Length);
-            box.SelectionColor = color;
-            box.SelectionFont = GetCachedFont(box.Font.FontFamily.Name, size, style);
-            box.SelectionBackColor = background;
-        }
     }
 }
